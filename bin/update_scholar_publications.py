@@ -9,19 +9,28 @@ appends a minimal BibTeX stub so the publication page stays up to date.
 The BibTeX stub is intentionally minimal — fill in the journal/venue,
 DOI, abstract, etc. manually after the script adds it.
 
+Google Scholar is fetched with one plain HTTP request for the profile's
+publication list (no `scholarly`): scholarly reacts to a captcha by opening a
+browser and waiting up to a week for a human, and to a 403 by sleeping 1-2
+minutes per retry, which made every CI run hit the job timeout. Full metadata
+(author list, venue, DOI) comes from OpenAlex. If Scholar blocks the runner,
+the script emits a warning and exits 0 so the next weekly run retries.
+
 Run manually:  python bin/update_scholar_publications.py
 Runs via:       .github/workflows/update-publications.yml (weekly)
 """
 
+import html
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 import yaml
-from scholarly import scholarly
 
 
 BIB_FILE = "_bibliography/papers.bib"
@@ -98,7 +107,7 @@ def _norm(title: str) -> str:
 
 
 def openalex_lookup(title: str) -> dict:
-    """Fetch metadata for `title` from OpenAlex; return a scholarly-style bib dict or {}.
+    """Fetch metadata for `title` from OpenAlex; return a bib dict or {}.
 
     Google Scholar serves a bot-verification page for per-publication pages, so
     scholarly.fill(pub) can't get author lists. OpenAlex is free and keyless.
@@ -130,9 +139,71 @@ def openalex_lookup(title: str) -> dict:
         return bib
     return {}
 
+SCHOLAR_URL = "https://scholar.google.com/citations"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+CAPTCHA_MARKERS = ("gs_captcha", "recaptcha", "captcha-form", "unusual traffic")
+
+
+class ScholarBlocked(Exception):
+    """Google Scholar refused the request (captcha / 403 / 429)."""
+
+
+def _strip_tags(fragment: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", fragment)).strip()
+
+
+def fetch_scholar_publications(scholar_id: str, page_size: int = 100, max_pages: int = 5) -> list[dict]:
+    """Return [{title, author, venue, pub_year}] from the public profile list.
+
+    The profile list truncates long author lists with "...", so `author` here
+    is only a fallback; OpenAlex supplies the full list.
+    """
+    pubs = []
+    for page in range(max_pages):
+        query = urllib.parse.urlencode(
+            {"user": scholar_id, "hl": "en", "cstart": page * page_size, "pagesize": page_size}
+        )
+        req = urllib.request.Request(
+            f"{SCHOLAR_URL}?{query}",
+            headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body = r.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429, 503):
+                raise ScholarBlocked(f"HTTP {e.code}") from e
+            raise
+        if any(m in body.lower() for m in CAPTCHA_MARKERS) or "sorry/index" in body:
+            raise ScholarBlocked("captcha / bot-verification page")
+
+        rows = re.findall(r'<tr class="gsc_a_tr">(.*?)</tr>', body, re.DOTALL)
+        if not rows and page == 0:
+            if 'id="gsc_prf_in"' not in body:
+                raise ScholarBlocked("profile page not served (no profile header)")
+            raise RuntimeError("Scholar profile parsed but no publication rows found; page layout may have changed")
+        for row in rows:
+            title_m = re.search(r'class="gsc_a_at"[^>]*>(.*?)</a>', row, re.DOTALL)
+            grays = re.findall(r'<div class="gs_gray">(.*?)</div>', row, re.DOTALL)
+            year_m = re.search(r'<span class="gsc_a_h[^"]*">(\d{4})</span>', row)
+            venue = re.sub(r'<span class="gs_oph">.*?</span>', "", grays[1]) if len(grays) > 1 else ""
+            pubs.append({
+                "title": _strip_tags(title_m.group(1)) if title_m else "",
+                "author": _strip_tags(grays[0]) if grays else "",
+                "venue": _strip_tags(venue),
+                "pub_year": year_m.group(1) if year_m else "",
+            })
+        if len(rows) < page_size:
+            break
+        time.sleep(2)
+    return pubs
+
 
 def pub_to_bibtex_stub(pub: dict, existing_keys: set) -> tuple[str, str]:
-    """Convert a scholarly publication dict to a minimal BibTeX entry."""
+    """Convert a {"bib": {...}} publication dict to a minimal BibTeX entry."""
     bib = pub.get("bib", {})
     title = bib.get("title", "").replace("{", "").replace("}", "")
     authors = bib.get("author", "")
@@ -198,48 +269,38 @@ def main() -> None:
     existing_titles = extract_existing_titles(bib_content)
     existing_keys = extract_existing_keys(bib_content)
 
-    scholarly.set_timeout(15)
-    scholarly.set_retries(2)
     try:
-        author = scholarly.search_author_id(scholar_id)
-        author_data = scholarly.fill(author, sections=["publications"])
-    except Exception as e:
-        print(f"Error fetching author data: {e}")
-        sys.exit(1)
-
-    publications = author_data.get("publications", [])
+        publications = fetch_scholar_publications(scholar_id)
+    except ScholarBlocked as e:
+        msg = f"Google Scholar blocked the request ({e}); no changes made, will retry next run."
+        print(f"::warning::{msg}")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a") as f:
+                f.write(f"**{msg}**\n")
+        return
     print(f"Found {len(publications)} publications on Google Scholar.")
 
     new_entries = []
     skipped = []
-    for pub in publications:
-        bib = pub.get("bib", {})
-        raw_title = bib.get("title", "")
+    for scholar_bib in publications:
+        raw_title = scholar_bib["title"]
         norm_title = re.sub(r"\s+", " ", raw_title).lower().strip()
         if norm_title and norm_title in existing_titles:
             print(f"  [exists] {raw_title}")
             continue
 
+        # Scholar's list view gives initials-only, often truncated ("...")
+        # author lists and no DOI, so the full record must come from OpenAlex.
+        bib = {**scholar_bib, "author": ""}
+        try:
+            oa = openalex_lookup(raw_title) if raw_title else {}
+            if oa:
+                print(f"  [openalex] {raw_title}")
+                bib = {**bib, **oa, "venue": oa.get("venue") or scholar_bib["venue"]}
+        except Exception as e:
+            print(f"  [openalex-failed] {raw_title} -- {e}")
         reasons = incompleteness_reasons(bib)
-        if reasons:
-            # The author-level fetch returns shallow records (no author list,
-            # sometimes no venue). Deep-fill this one publication and re-check.
-            try:
-                pub = scholarly.fill(pub)
-                bib = pub.get("bib", {})
-                reasons = incompleteness_reasons(bib)
-            except Exception as e:
-                print(f"  [fill-failed] {raw_title} -- {e}")
-        if reasons and raw_title:
-            try:
-                oa = openalex_lookup(raw_title)
-                if oa:
-                    print(f"  [openalex] {raw_title}")
-                    bib = {**bib, **oa}
-                    pub = {**pub, "bib": bib}
-                    reasons = incompleteness_reasons(bib)
-            except Exception as e:
-                print(f"  [openalex-failed] {raw_title} -- {e}")
         if reasons:
             label = raw_title or "(untitled)"
             print(f"  [skipped-incomplete] {label} -- {', '.join(reasons)}")
@@ -247,7 +308,7 @@ def main() -> None:
             continue
 
         print(f"  [new]    {raw_title}")
-        _, entry = pub_to_bibtex_stub(pub, existing_keys)
+        _, entry = pub_to_bibtex_stub({"bib": bib}, existing_keys)
         new_entries.append(entry)
         existing_titles.add(norm_title)
 
