@@ -14,10 +14,10 @@ publication list (no `scholarly`): scholarly reacts to a captcha by opening a
 browser and waiting up to a week for a human, and to a 403 by sleeping 1-2
 minutes per retry, which made every CI run hit the job timeout. Full metadata
 (author list, venue, DOI) comes from OpenAlex. If Scholar blocks the runner,
-the script emits a warning and exits 0 so the next weekly run retries.
+the script emits a warning and exits 0 so the next monthly run retries.
 
 Run manually:  python bin/update_scholar_publications.py
-Runs via:       .github/workflows/update-publications.yml (weekly)
+Runs via:       .github/workflows/update-publications.yml (monthly)
 """
 
 import html

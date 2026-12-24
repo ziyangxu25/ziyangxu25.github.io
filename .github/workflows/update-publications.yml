@@ -2,7 +2,7 @@ name: Update Publications from Google Scholar
 
 on:
   schedule:
-    - cron: "0 2 * * 1" # Every Monday at 2am UTC (after citations workflow at midnight)
+    - cron: "0 2 1 * *" # 1st of every month at 2am UTC
   workflow_dispatch:
 
 permissions:
